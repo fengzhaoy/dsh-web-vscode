@@ -42,6 +42,15 @@ export interface VscodeToolsRemote {
   vscodeStop(sessionId: SessionId, signal?: AbortSignal): Promise<RemoteResult<void>>
 }
 
+/** Glyph props DSH hands to the `guide[].icon` component (a subset of
+ *  @deepseek-ai/dsh-client-ui-primitives' IconProps). Redeclared here for the
+ *  same reason as VscodeTabInfo below: this bundle then keeps no runtime or
+ *  type dependency on that package's tree. */
+export interface IconProps {
+  readonly size?: number
+  readonly className?: string
+}
+
 /** Props injected into the VS Code view. */
 export interface VscodeViewInjected {
   readonly sessionId: string | undefined

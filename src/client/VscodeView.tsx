@@ -131,7 +131,11 @@ export function VscodeView(props: VscodeViewInjected) {
     }
     // An explicit restart invalidates the live document; drop it first so the
     // next frame is created fresh instead of showing the stopped workbench.
-    if (restart) destroyVscodeFrame()
+    // Only THIS view's frame: another tab may be showing the same URL.
+    if (restart) {
+      const stale = info?.url ?? shownUrl.current
+      if (stale !== undefined) destroyVscodeFrame(stale)
+    }
     // Adopt a workbench that is already alive BEFORE awaiting the host: the
     // server survives tab switches, so a re-entry must not wait on the round
     // trip (and must never show a "starting" pill over a loaded workbench).
@@ -174,7 +178,8 @@ export function VscodeView(props: VscodeViewInjected) {
 
   const stopVscode = useCallback(async () => {
     if (sessionId === undefined) return
-    destroyVscodeFrame()
+    const stale = info?.url ?? shownUrl.current
+    if (stale !== undefined) destroyVscodeFrame(stale)
     shownUrl.current = undefined
     forgetSessionUrl(sessionId)
     try { await vscodeTools.vscodeStop(sessionId) } catch { /* already gone */ }
@@ -225,7 +230,13 @@ export function VscodeView(props: VscodeViewInjected) {
   // Leaving the tab unmounts this body: park the overlay (hide only) so the
   // loaded workbench stays alive for the next entry. The anchor stays parked
   // until a new mount re-points it.
-  useEffect(() => () => { parkVscodeFrame() }, [])
+  useEffect(() => {
+    // Capture the node while mounted: React nulls a ref before running the
+    // cleanup of a sibling that unmounts in the same commit, and the claim is
+    // keyed by that node.
+    const anchor = anchorRef.current
+    return () => { parkVscodeFrame(anchor) }
+  }, [])
 
   const alreadyLoaded = info !== undefined && hasVscodeFrame(info.url)
 

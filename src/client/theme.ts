@@ -3,10 +3,10 @@
  * rules, prefixed vscode-). Injected at runtime by the client bundle (DSH
  * serves only /plugins/<id>/client.js, so the CSS rides inside the JS).
  *
- * The iframe itself is NOT inside the React tree: vscodeFrameHost keeps it in a
- * <body>-level, position:fixed overlay (.vscode-overlay) that is positioned
- * over the per-mount anchor (.vscode-anchor). A tab switch only hides the
- * overlay, so the loaded workbench is cached instead of reloaded.
+ * The iframe itself is NOT inside the React tree: vscodeFrameHost keeps one
+ * frame per code-server URL in a body-level .vscode-stage that is never
+ * re-parented (moving an iframe reloads its document). A tab switch only
+ * repositions or hides that stage, so the workbench is cached, not reloaded.
  */
 export const VSCODE_STYLES = `
 /* While the VS Code view is mounted in the conversation ring, take the full
@@ -43,11 +43,16 @@ export const VSCODE_STYLES = `
 .vscode-guide-retry{margin-top:18px;padding:6px 18px;cursor:pointer;border:1px solid #0e639c;
   background:#0e639c;color:#fff;border-radius:3px}
 .vscode-guide-retry:hover{filter:brightness(1.1)}
-/* The anchor only reserves the box the overlay is laid over; the workbench is
-   painted by .vscode-overlay, which lives on <body> and never leaves the
-   document (that is what keeps the iframe from reloading on a tab switch). */
-.vscode-anchor{flex:1;min-height:0;width:100%;background:#1e1e1e}
-.vscode-overlay{position:fixed;top:0;left:0;width:0;height:0;overflow:hidden;z-index:2147483000;background:#1e1e1e}
-.vscode-overlay[data-hidden='true']{display:none}
-.vscode-overlay .vscode-frame{display:block;width:100%;height:100%;border:none;background:#1e1e1e}
+/* The anchor only reserves the box the workbench is laid over. The stage is
+   laid exactly over whichever anchor is painting it (see pickAnchor), and is
+   hidden — never unmounted, never re-parented — when no anchor shows it. */
+.vscode-anchor{position:relative;flex:1;min-height:0;width:100%;background:#1e1e1e}
+/* The stage is the frame's permanent home: attached to <body> once, never
+   re-parented (moving an <iframe> reloads its document). Everything else is a
+   style write — position when an anchor shows it, display:none when hidden. */
+.vscode-stage{position:fixed;top:0;left:0;width:0;height:0;overflow:hidden;z-index:2147483000;background:#1e1e1e}
+/* FAILSAFE under the JS: a hidden stage must stay off screen even if the
+   script never runs its hide branch (e.g. its anchor was torn out by React). */
+.vscode-stage[data-hidden='true']{display:none !important}
+.vscode-frame{display:block;width:100%;height:100%;border:none;background:#1e1e1e}
 `

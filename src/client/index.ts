@@ -12,6 +12,7 @@
  */
 import type { VscodeClientContext, VscodeToolsRemote, VscodeViewInjected } from './types.js'
 import { VscodeView } from './VscodeView.js'
+import { IconVscode } from './IconVscode.js'
 import { TYPERT_REMOTE } from '../typert.remote-client.js'
 import { NS, zh, en } from './locales.js'
 import { VSCODE_STYLES } from './theme.js'
@@ -222,9 +223,13 @@ export async function apply(ctx: VscodeClientContext) {
           order: 21,
           title: () => t('view.vscode'),
           description: () => t('view.vscodeGuide'),
+          // Without this the entry is the only capsule on the guide page with
+          // no glyph (DSH then leaves the slot empty, not a placeholder).
+          icon: IconVscode,
         }],
       })
     }, 'ui-vscode: sidebar tab type')
+
 
     ctx.effect(() => {
       return ctx.slots.inject('sidebar.right.pane.tab', () =>

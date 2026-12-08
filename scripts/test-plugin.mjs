@@ -108,10 +108,17 @@ check('findCodeServer ignores entries that do not exist', findCodeServer({ HOME:
   check('session container stretches under vscode view', theme.includes(`:has([data-vscode-view]) > div{flex:1 1 0%`))
   check('view root carries the data-vscode-view marker', view.includes('data-vscode-view=""'))
   check('view mounts the persistent overlay for a served url', view.includes('mountFrame(res.value.url)'))
-  check('view parks the overlay when its body unmounts', view.includes('useEffect(() => () => { parkVscodeFrame() }, [])'))
+  // The node is captured while mounted: React nulls a ref before running the
+  // cleanup, and passing null must never be read as "withdraw every claim"
+  // (that silently dropped the right sidebar's claim and left its workbench
+  // blank the next time the pane opened).
+  check('view parks only its own anchor when the body unmounts',
+    /const anchor = anchorRef\.current[\s\S]{0,120}parkVscodeFrame\(anchor\)/.test(view))
+  check('parking a parked/unknown anchor is not read as "clear everything"',
+    !/claims\.clear\(\)/.test(src('src/client/vscodeFrameHost.ts')))
   const viewCode = view.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
   check('view never renders the iframe in its own tree', !/<iframe[\s>]/.test(viewCode) && view.includes('shownUrl') && view.includes('showVscodeFrame'))
-  check('only an explicit restart destroys the frame', (view.match(/destroyVscodeFrame\(\)/g) ?? []).length === 2 && view.includes('if (restart) destroyVscodeFrame()'))
+  check('destroy is scoped to this view\'s url, never global', !/destroyVscodeFrame\(\)/.test(view) && (view.match(/destroyVscodeFrame\(stale\)/g) ?? []).length === 2)
 }
 
 // --- manifest parity ---
@@ -129,93 +136,123 @@ check('findCodeServer ignores entries that do not exist', findCodeServer({ HOME:
   check('vscode methods reach the browser proxy', client.includes('vscodeOpen') && client.includes('vscodeStop'))
 }
 
-// --- persistent overlay (behavioural, needs no browser) ---
-// The whole point: an iframe that leaves the document is destroyed by the
-// browser, so the frame must live OUTSIDE React and a tab switch must only
-// hide it. These checks drive vscodeFrameHost against a minimal DOM stub and
-// assert the frame node is never detached.
+// --- persistent frame stage (behavioural, needs no browser) ---
+// The one rule these checks enforce: an <iframe> must never be re-parented.
+// Chromium re-loads a frame's document on EVERY appendChild — even into its
+// current parent — so any "move it into that box" scheme reloads the whole
+// workbench and breaks the plugin's core promise (切 tab 不重载).
 {
   const mk = (tag) => {
-    // `attrs` holds DOM attributes; `className` is a plain property, like the DOM.
     const attrs = {}
+    const children = []
     const el = {
-      tag, attrs, className: '', style: {}, children: [], parent: null, isConnected: true, src: '',
+      tag, attrs, className: '', style: {}, children, parent: null, isConnected: true, src: '',
+      offsetParent: null,
       getAttribute: (k) => (k in attrs ? attrs[k] : null),
       setAttribute: (k, v) => { attrs[k] = String(v) },
-      appendChild: (c) => { c.parent = el; el.children.push(c); return c },
+      contains: (n) => { let c = n && n.parent; while (c) { if (c === el) return true; c = c.parent } return false },
+      appendChild: (c) => {
+        // Count real re-parents, like a browser would treat them.
+        if (c.parent !== el) (globalThis.__appends = (globalThis.__appends || 0) + 1)
+        if (c.parent) c.remove()
+        c.parent = el; children.push(c); c.isConnected = true; return c
+      },
       remove: () => {
-        const kids = el.parent?.children
-        if (kids !== undefined) { const i = kids.indexOf(el); if (i >= 0) kids.splice(i, 1) }
-        el.parent = null
-        el.isConnected = false
+        const kids = el.parent && el.parent.children
+        if (kids) { const i = kids.indexOf(el); if (i >= 0) kids.splice(i, 1) }
+        el.parent = null; el.isConnected = false
       },
       getBoundingClientRect: () => ({ top: 50, left: 10, width: 800, height: 600, right: 810, bottom: 650 }),
-      closest: () => null,
-      querySelector: (s) => s.includes('vscode-anchor') ? (anchor.isConnected ? anchor : null) : null,
+      closest: (sel) => {
+        const attr = sel.replace(/^\[/, '').replace(/\]$/, '').split('=')[0]
+        let n = el
+        while (n) { if (attr in n.attrs) return n; n = n.parent }
+        return null
+      },
     }
     return el
   }
   const body = mk('body')
-  const anchor = mk('div')
-  anchor.isConnected = false
-  const doc = {
-    body,
-    documentElement: body,
-    createElement: (tag) => mk(tag),
-    querySelector: (s) => s.includes('vscode-anchor') ? (anchor.isConnected ? anchor : null) : null,
-  }
+  const doc = { body, documentElement: body, createElement: (t) => mk(t), querySelector: () => null }
   const win = { innerWidth: 1600, innerHeight: 1000, document: doc }
   let rafCb = null
   const raf = (f) => { rafCb = f; return 1 }
-  win.requestAnimationFrame = raf
-  win.cancelAnimationFrame = () => { rafCb = null }
-  const g = globalThis
-  g.window = win
-  g.document = doc
-  // The host uses the bare requestAnimationFrame global, exactly like a page.
-  g.requestAnimationFrame = raf
-  g.cancelAnimationFrame = () => { rafCb = null }
+  win.requestAnimationFrame = raf; win.cancelAnimationFrame = () => { rafCb = null }
+  globalThis.window = win; globalThis.document = doc
+  globalThis.requestAnimationFrame = raf; globalThis.cancelAnimationFrame = () => { rafCb = null }
+
   const host = await import('../src/client/vscodeFrameHost.ts')
   const URL0 = 'http://127.0.0.1:9001/?folder=%2Fw'
+  const allFrames = () => {
+    const found = []
+    const walk = (n) => { for (const c of n.children) { if (c.tag === 'iframe') found.push(c); walk(c) } }
+    walk(body)
+    return found
+  }
 
-  anchor.isConnected = true
-  body.appendChild(anchor)
-  host.showVscodeFrame(URL0, anchor)
+  const anchorA = mk('div')
+  anchorA.offsetParent = body
+  anchorA.getBoundingClientRect = () => ({ top: 41, left: 0, width: 900, height: 800, right: 900, bottom: 841 })
+  body.appendChild(anchorA)
+
+  host.showVscodeFrame(URL0, anchorA)
   rafCb?.()
-  const overlay = body.children.find((c) => c.className === 'vscode-overlay')
-  const frame0 = overlay?.children[0]
-  check('overlay container lives on <body>, not in React', overlay !== undefined)
-  check('first show creates the frame', frame0?.tag === 'iframe' && (frame0.attrs['src'] ?? frame0.src) === URL0)
-  check('a shown overlay gets the anchor rect', overlay?.style.width === '800px' && overlay?.attrs['data-hidden'] === 'false')
-  check('a live frame is reported as cached', host.hasVscodeFrame(URL0) === true)
+  const frames = allFrames()
+  const frame0 = frames[0]
+  const stage = frame0.parent
+  // Baseline: creating the stage and placing the frame inside it is the LAST
+  // time either node's parent is set. Everything below must leave it alone.
+  const appendsAtCreate = globalThis.__appends || 0
+  check('one stage is created on <body>', stage !== null && stage !== undefined && body.children.includes(stage))
+  check('exactly one frame exists', frames.length === 1 && frame0.tag === 'iframe' && frame0.src === URL0)
+  check('a shown stage gets the anchor rect', stage.style.width === '900px' && stage.style.height === '800px' && stage.attrs['data-hidden'] === 'false')
 
-  // Tab switch: the body unmounts -> anchor leaves the document. The frame
-  // must stay attached (that is what keeps its document alive).
-  anchor.remove()
-  anchor.isConnected = false
+  // Tab switch: the view unmounts and withdraws its claim. The frame must stay
+  // EXACTLY where it is — same parent, same node — only hidden.
+  host.parkVscodeFrame(anchorA)
+  check('withdrawing a claim hides the stage', stage.attrs['data-hidden'] === 'true' && stage.style.display === 'none')
+  check('withdrawing a claim does not detach the frame', allFrames().length === 1 && frame0.parent === stage)
+
+  // Coming back: a claim again — still no re-parent.
+  host.showVscodeFrame(URL0, anchorA)
+  check('re-showing reuses the same stage and frame', frame0.parent === stage && allFrames().length === 1 && stage.attrs['data-hidden'] === 'false')
+  check('re-showing never re-parents the iframe', (globalThis.__appends || 0) === appendsAtCreate)
+
+  // The right-sidebar anchor mounts while the main tab still claims the url:
+  // the sidebar wins (it floats over the conversation column) and the frame is
+  // repositioned in place — never moved.
+  const anchorB = mk('div')
+  anchorB.setAttribute('data-sidebar-right-panel', 'push')
+  anchorB.offsetParent = body
+  anchorB.getBoundingClientRect = () => ({ top: 60, left: 1100, width: 500, height: 900, right: 1600, bottom: 960 })
+  body.appendChild(anchorB)
+  const appendsBefore = globalThis.__appends || 0
+  host.showVscodeFrame(URL0, anchorB)
+  check('a visible sidebar takes the stage over (its rect wins)',
+    stage.style.left === '1100px' && stage.style.width === '500px' && allFrames().length === 1)
+  check('handing over to the sidebar never re-parents the iframe', (globalThis.__appends || 0) === appendsBefore)
+
+  // The sidebar closes: the main tab's claim is still there, so the stage
+  // returns to the conversation column by itself.
+  host.parkVscodeFrame(anchorB)
+  check('closing the sidebar hands the stage back to the main tab',
+    stage.style.left === '0px' && stage.style.width === '900px' && stage.attrs['data-hidden'] === 'false')
+  check('...and the frame is still the very same node', frame0.parent === stage && allFrames().length === 1)
+
+  // Steady state: 20 frames of the loop must not touch the DOM structure.
+  const appendsSteady = globalThis.__appends || 0
+  for (let i = 0; i < 20; i += 1) rafCb?.()
+  check('20 steady-state frames never re-parent the iframe (no reload)', (globalThis.__appends || 0) === appendsSteady)
+
+  // Explicit reload / stop is the only path that really destroys it.
+  host.destroyVscodeFrame(URL0)
+  check('destroy removes the stage and the frame for real', allFrames().length === 0 && host.hasVscodeFrame(URL0) === false)
+
+  // A different url gets its own stage.
+  host.showVscodeFrame('http://127.0.0.1:9002/', anchorA)
   rafCb?.()
-  check('unmounted anchor parks the overlay', overlay?.attrs['data-hidden'] === 'true')
-  check('parking NEVER detaches the frame', body.children.some((c) => c.children[0] === frame0))
-  check('parked frame is still cached', host.hasVscodeFrame(URL0) === true && body.children.some((c) => c.children[0] === frame0))
-
-  // Tab switch back: a NEW anchor mounts; the SAME frame must be reused.
-  body.appendChild(anchor)
-  anchor.isConnected = true
-  host.showVscodeFrame(URL0, anchor)
-  rafCb?.()
-  check('re-showing reuses the same iframe (no reload)', body.children.find((c) => c.className === 'vscode-overlay')?.children[0] === frame0)
-  check('re-shown overlay is visible again', overlay?.attrs['data-hidden'] === 'false')
-
-  // Hidden by the host (right sidebar inactive tab): invisible box parks it.
-  anchor.getBoundingClientRect = () => ({ top: 0, left: 0, width: 0, height: 0, right: 0, bottom: 0 })
-  rafCb?.()
-  check('a hidden anchor parks the overlay', overlay?.attrs['data-hidden'] === 'true')
-
-  // Explicit reload / stop: the only path that really destroys the frame.
-  anchor.getBoundingClientRect = () => ({ top: 50, left: 10, width: 800, height: 600, right: 810, bottom: 650 })
-  host.destroyVscodeFrame()
-  check('destroy removes the frame for real', !body.children.some((c) => c.children[0] === frame0) && host.hasVscodeFrame(URL0) === false)
-  check('a different url builds a fresh frame', (() => { host.showVscodeFrame('http://127.0.0.1:9002/', anchor); rafCb?.(); return (body.children.find((c) => c.className === 'vscode-overlay')?.children[0])?.src === 'http://127.0.0.1:9002/' })())
+  const fresh = allFrames()
+  check('a different url builds a fresh stage', fresh.length === 1 && fresh[0].src === 'http://127.0.0.1:9002/')
 }
 
 // --- live round trip (only when installed) ---
